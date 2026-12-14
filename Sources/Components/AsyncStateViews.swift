@@ -49,6 +49,28 @@ struct LoadErrorView: View {
     }
 }
 
+/// macOS не пустила в локальную сеть: что случилось и кнопка прямо в нужный раздел настроек.
+struct LocalNetworkBlockedBanner: View {
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: AppIcon.warning)
+                .foregroundStyle(.orange)
+            Text("macOS blocks Jellia from your local network. Allow Jellia under Privacy & Security > Local Network.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Open Settings") {
+                openURL(LocalNetworkAccess.settingsURL)
+            }
+        }
+        .padding(AppSpacing.sm)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.small, style: .continuous))
+    }
+}
+
 struct LoadingRowsView: View {
     var body: some View {
         VStack(spacing: AppSpacing.row) {

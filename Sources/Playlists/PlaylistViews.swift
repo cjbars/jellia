@@ -29,7 +29,7 @@ private struct PlaylistCardView: View {
         VStack(alignment: .leading, spacing: AppSpacing.xs) {
             ZStack(alignment: .bottomLeading) {
                 RemoteArtworkView(
-                    artworkID: playlist.itemID ?? playlist.id,
+                    artworkID: playlist.artworkKey ?? playlist.itemID ?? playlist.id,
                     fallbackSymbol: AppIcon.playlists,
                     fallbackGradient: AppFallback.playlist,
                     maxPixelSize: 512
@@ -94,7 +94,7 @@ struct PlaylistDetailView: View {
                 if let playlist = appState.selectedPlaylist {
                     HStack(alignment: .top, spacing: AppSpacing.hero) {
                         RemoteArtworkView(
-                            artworkID: playlist.itemID ?? playlist.id,
+                            artworkID: playlist.artworkKey ?? playlist.itemID ?? playlist.id,
                             fallbackSymbol: AppIcon.playlists,
                             fallbackGradient: AppFallback.playlist
                         ) {

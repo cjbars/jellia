@@ -19,9 +19,29 @@ final class AppState: ObservableObject {
     @Published var signedIn = false
     @Published private(set) var serverInfo: JellyfinServerInfo?
     @Published private(set) var serverInfoError: String?
+    /// macOS не пускает в локальную сеть: показываем плашку с кнопкой в Системные настройки.
+    @Published private(set) var isLocalNetworkBlocked = false
     @Published var serverURL: String = UserDefaults.standard.string(forKey: AppConfiguration.DefaultsKey.serverURL) ?? "" {
-        didSet { UserDefaults.standard.set(serverURL, forKey: AppConfiguration.DefaultsKey.serverURL) }
+        didSet {
+            UserDefaults.standard.set(serverURL, forKey: AppConfiguration.DefaultsKey.serverURL)
+            if serverURL != oldValue {
+                loginServer = nil
+            }
+        }
     }
+    /// Тип API, выбранный на экране входа; после входа клиент берётся по типу API сессии.
+    @Published var apiKind: ServerAPIKind = AppState.storedAPIKind {
+        didSet {
+            UserDefaults.standard.set(apiKind.rawValue, forKey: AppConfiguration.DefaultsKey.apiKind)
+            if apiKind != oldValue {
+                loginServer = nil
+            }
+        }
+    }
+    /// Сервер, найденный по адресу на экране входа, — только для показа под полем адреса.
+    @Published private(set) var loginServer: JellyfinServerInfo?
+    /// Оценки, поставленные в этой сессии, по Jellyfin ID трека — поверх `Track.rating` из загруженных копий.
+    @Published private var ratingOverrides: [String: Int] = [:]
     @Published var username = ""
     @Published var password = ""
     @Published var searchText = "" {
@@ -58,12 +78,15 @@ final class AppState: ObservableObject {
     @Published var playlistLoadError: String?
     @Published var selectedArtist: Artist?
     @Published var selectedArtistTracks: [Track] = []
+    @Published var selectedArtistTopTracks: [Track] = []
     @Published var selectedArtistAlbums: [Album] = []
     @Published var selectedArtistAppearances: [Track] = []
+    @Published var selectedArtistSimilar: [Artist] = []
     @Published var isLoadingArtist = false
     @Published var artistLoadError: String?
     @Published var selectedAlbum: Album?
     @Published var selectedAlbumTracks: [Track] = []
+    @Published var selectedAlbumSimilar: [Album] = []
     @Published var isLoadingAlbum = false
     @Published var albumLoadError: String?
     @Published var statusMessage = "Ready"
@@ -73,7 +96,12 @@ final class AppState: ObservableObject {
     private let sessionStore = SessionStore()
     let navigation = LibraryNavigationState()
     let playbackProgress = PlaybackProgressState()
-    private let client: any JellyfinAPI = JellyfinClient()
+    private let jellyfinClient = JellyfinClient()
+    private let subsonicClient = SubsonicClient()
+    /// Клиент по типу API сессии; без сессии (экран входа) — по выбору на экране.
+    private var client: any JellyfinAPI {
+        client(for: session?.apiKind ?? apiKind)
+    }
     private let playback = PlaybackController()
     private let libraryCache = LibraryCache()
     private let artworkCache = ArtworkCache()
@@ -99,6 +127,18 @@ final class AppState: ObservableObject {
     private static var storedCacheSizeMB: Int {
         let stored = UserDefaults.standard.integer(forKey: AppConfiguration.DefaultsKey.cacheSizeMB)
         return stored == 0 ? AppConfiguration.defaultArtworkCacheSizeMB : stored
+    }
+
+    private static var storedAPIKind: ServerAPIKind {
+        UserDefaults.standard.string(forKey: AppConfiguration.DefaultsKey.apiKind)
+            .flatMap(ServerAPIKind.init(rawValue:)) ?? .jellyfin
+    }
+
+    private func client(for kind: ServerAPIKind) -> any JellyfinAPI {
+        switch kind {
+        case .jellyfin: return jellyfinClient
+        case .subsonic: return subsonicClient
+        }
     }
 
     private static var storedDateDisplayFormat: DateDisplayFormat {
@@ -171,6 +211,11 @@ final class AppState: ObservableObject {
             }
         }
         syncSystemPlaybackState()
+        Task { [weak self] in
+            for await blocked in JellyfinNetworking.shared.localNetworkBlocked {
+                self?.isLocalNetworkBlocked = blocked
+            }
+        }
         restoreState()
     }
 
@@ -184,12 +229,20 @@ final class AppState: ObservableObject {
 
         signInTask?.cancel()
         let suppliedPassword = password
-        statusMessage = "Signing in..."
+        // Выбор на экране входа действует только на этот вход; после него клиент берётся по сессии.
+        let signInClient = client(for: apiKind)
+        statusMessage = "Connecting..."
         signInTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let authenticated = try await client.authenticate(
-                    serverURL: trimmedServer,
+                let server = try await signInClient.resolveServer(serverURL: trimmedServer)
+                try Task.checkCancellation()
+                self.serverURL = server.baseURL.absoluteString
+                self.loginServer = server.info
+                self.statusMessage = "Signing in..."
+
+                let authenticated = try await signInClient.authenticate(
+                    server: server,
                     username: trimmedUsername,
                     password: suppliedPassword
                 )
@@ -197,7 +250,6 @@ final class AppState: ObservableObject {
                 try persistSession(authenticated)
                 self.session = authenticated
                 self.serverInfo = authenticated.server
-                self.serverURL = authenticated.serverURL.absoluteString
                 self.username = authenticated.userName
                 self.password = ""
                 self.signedIn = true
@@ -237,6 +289,7 @@ final class AppState: ObservableObject {
         playlists = []
         artists = []
         favoriteTracks = []
+        ratingOverrides = [:]
         queue = []
         currentTrack = .empty
         finishLibrarySync()
@@ -429,8 +482,10 @@ final class AppState: ObservableObject {
             navigation.path.append(route)
         }
         selectedArtistTracks = []
+        selectedArtistTopTracks = []
         selectedArtistAlbums = []
         selectedArtistAppearances = []
+        selectedArtistSimilar = []
         artistLoadError = nil
         guard let session, let artistID = artist.itemID else {
             statusMessage = "Artist is not available"
@@ -462,6 +517,18 @@ final class AppState: ObservableObject {
                 self.isLoadingArtist = false
                 self.artistLoadError = nil
                 self.statusMessage = playableTracks.isEmpty ? "No tracks for artist" : "Artist loaded"
+                // Топ — отдельным запросом и не обязателен: ошибка или пустой ответ просто скрывают блок.
+                let topTracks = (try? await self.client.loadArtistTopTracks(
+                    artistID: artistID,
+                    artistName: artist.name,
+                    session: session
+                )) ?? []
+                guard !Task.isCancelled, self.selectedArtist?.itemID == artistID else { return }
+                self.selectedArtistTopTracks = topTracks
+                // Похожие — так же необязательны. Число песен карточки подгружают сами, как в списке артистов.
+                let similar = (try? await self.client.loadSimilarArtists(artistID: artistID, session: session)) ?? []
+                guard !Task.isCancelled, self.selectedArtist?.itemID == artistID else { return }
+                self.selectedArtistSimilar = similar
             } catch is CancellationError {
                 return
             } catch {
@@ -483,8 +550,10 @@ final class AppState: ObservableObject {
         artistLoadTask = nil
         selectedArtist = nil
         selectedArtistTracks = []
+        selectedArtistTopTracks = []
         selectedArtistAlbums = []
         selectedArtistAppearances = []
+        selectedArtistSimilar = []
         isLoadingArtist = false
         artistLoadError = nil
     }
@@ -502,6 +571,7 @@ final class AppState: ObservableObject {
     private func loadAlbumDetails(_ album: Album) {
         albumLoadTask?.cancel()
         selectedAlbumTracks = []
+        selectedAlbumSimilar = []
         albumLoadError = nil
         guard let session, let albumID = album.itemID else {
             statusMessage = "Album is not available"
@@ -521,6 +591,10 @@ final class AppState: ObservableObject {
                 self.isLoadingAlbum = false
                 self.albumLoadError = nil
                 self.statusMessage = tracks.isEmpty ? "Album is empty" : "Album loaded"
+                // Похожие необязательны: ошибка или пустой ответ просто скрывают блок.
+                let similar = (try? await self.client.loadSimilarAlbums(albumID: albumID, session: session)) ?? []
+                guard !Task.isCancelled, self.selectedAlbum?.itemID == albumID else { return }
+                self.selectedAlbumSimilar = similar
             } catch is CancellationError {
                 return
             } catch {
@@ -564,6 +638,7 @@ final class AppState: ObservableObject {
         albumLoadTask = nil
         selectedAlbum = nil
         selectedAlbumTracks = []
+        selectedAlbumSimilar = []
         isLoadingAlbum = false
         albumLoadError = nil
     }
@@ -906,6 +981,13 @@ final class AppState: ObservableObject {
         playbackDuration = 0
     }
 
+    /// Остановить перед выходом и дождаться, пока Stopped уйдёт на сервер:
+    /// по нему засчитывается прослушивание.
+    func stopPlaybackBeforeExit() async {
+        stopPlayback()
+        await playback.waitForReports()
+    }
+
     func clearQueue() {
         queueLoadTask?.cancel()
         queueLoadTask = nil
@@ -1038,28 +1120,75 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Оценка в звёздах: поставленная в этой сессии, иначе пришедшая с треком.
+    func rating(for track: Track) -> Int {
+        rating(itemID: track.itemID, stored: track.rating)
+    }
+
+    func rate(_ track: Track, stars clicked: Int) {
+        rate(itemID: track.itemID, stored: track.rating, stars: clicked)
+    }
+
+    /// Оценка любой сущности по её id с сервера: трек и альбом ставятся одним `setRating`.
+    func rating(itemID: String?, stored: Int?) -> Int {
+        guard let itemID else { return 0 }
+        return ratingOverrides[itemID] ?? stored ?? 0
+    }
+
+    func rate(itemID: String?, stored: Int?, stars clicked: Int) {
+        guard let session, let itemID else { return }
+        let previous = rating(itemID: itemID, stored: stored)
+        let stars = TrackRating.stars(afterClicking: clicked, current: previous)
+        ratingOverrides[itemID] = stars
+        statusMessage = stars == 0 ? "Rating removed" : "Rated \(stars) of \(TrackRating.maxStars)"
+        Task {
+            do {
+                try await client.setRating(itemID: itemID, stars: stars, session: session)
+            } catch {
+                await MainActor.run {
+                    // Откатываем, только если оценку не успели поменять ещё раз.
+                    if self.ratingOverrides[itemID] == stars {
+                        self.ratingOverrides[itemID] = previous
+                    }
+                    self.statusMessage = "Rating sync failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     func artworkURL(for track: Track, maxWidth: Int = 1_024) async -> URL? {
         guard let session else { return nil }
         guard let artworkID = ArtworkReference.itemID(for: track) else { return nil }
         return await artworkCache.localURL(
-            for: ArtworkReference.cacheKey(itemID: artworkID, maxWidth: maxWidth),
-            remoteURL: client.artworkURL(itemID: artworkID, maxWidth: maxWidth, session: session)
+            for: ArtworkReference.cacheKey(itemID: artworkID, maxWidth: maxWidth, api: session.apiKind),
+            remoteURL: client.artworkURL(itemID: artworkID, maxWidth: maxWidth, imageTag: track.coverArt, session: session)
         )
     }
 
+    /// Без `ImageTags.Primary` обложку не запрашиваем: Navidrome отдал бы заглушку, и она осела бы в кэше.
+    /// Ключ кэша с тегом: пересчитанный сервером коллаж скачивается заново.
     func artworkURL(for playlist: Playlist, maxWidth: Int = 1_024) async -> URL? {
-        guard let session, let itemID = playlist.itemID else { return nil }
-        return await artworkCache.localURL(for: ArtworkReference.cacheKey(itemID: itemID, maxWidth: maxWidth), remoteURL: client.artworkURL(itemID: itemID, maxWidth: maxWidth, session: session))
+        guard let session, let itemID = playlist.itemID, let artworkKey = playlist.artworkKey else { return nil }
+        return await artworkCache.localURL(
+            for: ArtworkReference.cacheKey(itemID: artworkKey, maxWidth: maxWidth, api: session.apiKind),
+            remoteURL: client.artworkURL(itemID: itemID, maxWidth: maxWidth, imageTag: playlist.imageTag, session: session)
+        )
     }
 
     func artworkURL(for artist: Artist, maxWidth: Int = 1_024) async -> URL? {
         guard let session, let itemID = artist.itemID else { return nil }
-        return await artworkCache.localURL(for: ArtworkReference.cacheKey(itemID: itemID, maxWidth: maxWidth), remoteURL: client.artworkURL(itemID: itemID, maxWidth: maxWidth, session: session))
+        return await artworkCache.localURL(
+            for: ArtworkReference.cacheKey(itemID: itemID, maxWidth: maxWidth, api: session.apiKind),
+            remoteURL: client.artworkURL(itemID: itemID, maxWidth: maxWidth, imageTag: artist.coverArt, session: session)
+        )
     }
 
     func artworkURL(for album: Album, maxWidth: Int = 1_024) async -> URL? {
         guard let session, let itemID = album.itemID else { return nil }
-        return await artworkCache.localURL(for: ArtworkReference.cacheKey(itemID: itemID, maxWidth: maxWidth), remoteURL: client.artworkURL(itemID: itemID, maxWidth: maxWidth, session: session))
+        return await artworkCache.localURL(
+            for: ArtworkReference.cacheKey(itemID: itemID, maxWidth: maxWidth, api: session.apiKind),
+            remoteURL: client.artworkURL(itemID: itemID, maxWidth: maxWidth, imageTag: album.coverArt, session: session)
+        )
     }
 
     private func restoreState() {
@@ -1075,6 +1204,7 @@ final class AppState: ObservableObject {
         }
 
         session = restored
+        apiKind = restored.apiKind
         serverInfo = restored.server
         signedIn = true
         serverURL = restored.serverURL.absoluteString
@@ -1110,6 +1240,9 @@ final class AppState: ObservableObject {
     private func restoreCachedLibrary(for session: JellyfinSession) async {
         guard let cached = await libraryCache.load() else { return }
         guard !Task.isCancelled, self.session?.accessToken == session.accessToken else { return }
+        // Копия другого сервера или другого API: id в ней не те, ждём свежую загрузку.
+        let expectedSource = LibraryCachePayload.source(serverURL: session.serverURL, api: session.apiKind)
+        guard cached.source == expectedSource || (cached.source == nil && session.apiKind == .jellyfin) else { return }
         var cachedArtists = cached.artists
         for index in cachedArtists.indices {
             cachedArtists[index].songCount = -1
@@ -1150,19 +1283,19 @@ final class AppState: ObservableObject {
 
     /// Первый запрос после запуска может упасть, пока macOS не выдала доступ к локальной сети,
     /// поэтому один раз повторяем попытку.
-    private func loadServerInfoRetrying(serverURL: URL) async throws -> JellyfinServerInfo {
+    private func loadServerInfoRetrying(for session: JellyfinSession) async throws -> JellyfinServerInfo {
         do {
-            return try await client.loadServerInfo(serverURL: serverURL)
+            return try await client.loadServerInfo(for: session)
         } catch {
             try await Task.sleep(for: .seconds(2))
-            return try await client.loadServerInfo(serverURL: serverURL)
+            return try await client.loadServerInfo(for: session)
         }
     }
 
     private func refreshServerInfo(for restored: JellyfinSession) async {
         let info: JellyfinServerInfo
         do {
-            info = try await loadServerInfoRetrying(serverURL: restored.serverURL)
+            info = try await loadServerInfoRetrying(for: restored)
         } catch {
             guard session?.accessToken == restored.accessToken else { return }
             serverInfoError = error.localizedDescription
@@ -1276,7 +1409,8 @@ final class AppState: ObservableObject {
             playlists: snapshot.playlists,
             artists: snapshot.artists,
             favoriteTracks: snapshot.favoriteTracks,
-            updatedAt: Date()
+            updatedAt: Date(),
+            source: session.map { LibraryCachePayload.source(serverURL: $0.serverURL, api: $0.apiKind) }
         )
         Task {
             await libraryCache.save(payload)
@@ -1346,6 +1480,14 @@ final class AppState: ObservableObject {
             updatedSearchArtists[index].songCount = count
         }
         searchResults.artists = updatedSearchArtists
+
+        var updatedSimilarArtists = selectedArtistSimilar
+        for index in updatedSimilarArtists.indices {
+            guard let artistID = updatedSimilarArtists[index].itemID,
+                  let count = updates[artistID] else { continue }
+            updatedSimilarArtists[index].songCount = count
+        }
+        selectedArtistSimilar = updatedSimilarArtists
 
         if let artistID = selectedArtist?.itemID, let count = updates[artistID] {
             selectedArtist?.songCount = count

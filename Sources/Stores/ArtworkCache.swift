@@ -1,8 +1,25 @@
 import Foundation
 
 actor ArtworkCache {
+    /// Сколько обложек качаем одновременно. Navidrome рисует по 2 и держит очередь;
+    /// без лимита сетка из сотен карточек переполняла её, и сервер отвечал 429.
+    private static let maxConcurrentDownloads = 4
+    /// Сколько раз повторяем запрос после 429/503 перед тем, как отложить обложку.
+    private static let maxThrottledAttempts = 3
+    /// После 404 не спрашиваем ту же обложку, пока не пройдёт эта пауза.
+    private static let missingRetryInterval: TimeInterval = 15 * 60
+    /// После прочих ошибок — короткая пауза, чтобы повторный показ карточки не дёргал сервер.
+    private static let failureRetryInterval: TimeInterval = 30
+
     private let baseDirectory: URL
     private var limitBytes: Int
+    private var activeDownloads = 0
+    private var slotWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Ключи, которые сейчас качаются, и кто ждёт их результата.
+    private var downloadWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var nextAttempt: [String: Date] = [:]
+    /// Общая пауза после 429/503: сервер перегружен целиком, а не одна обложка.
+    private var throttledUntil = Date.distantPast
 
     init() {
         let baseURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -19,35 +36,99 @@ actor ArtworkCache {
         baseDirectory.appendingPathComponent(itemID).appendingPathExtension("jpg")
     }
 
-    func localURL(for itemID: String, remoteURL: URL) async -> URL {
-        await cachedLocalURL(for: itemID, remoteURL: remoteURL) ?? remoteURL
-    }
-
-    func cachedLocalURL(for itemID: String, remoteURL: URL) async -> URL? {
+    /// Файл обложки из кэша или после загрузки; `nil` — обложки нет или сервер её не отдал.
+    /// Удалённый адрес не возвращаем: иначе вид скачал бы её второй раз в обход лимита.
+    func localURL(for itemID: String, remoteURL: URL) async -> URL? {
         let cached = cachedURL(for: itemID)
-        if FileManager.default.fileExists(atPath: cached.path) {
-            guard isImageFile(cached) else {
+        while !Task.isCancelled {
+            if FileManager.default.fileExists(atPath: cached.path) {
+                if isImageFile(cached) {
+                    touch(cached)
+                    return cached
+                }
                 try? FileManager.default.removeItem(at: cached)
-                return await cachedLocalURL(for: itemID, remoteURL: remoteURL)
             }
-            touch(cached)
-            return cached
-        }
-        do {
-            let (data, response) = try await JellyfinNetworking.shared.session.data(from: remoteURL)
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200..<300).contains(httpResponse.statusCode),
-                  isImageData(data)
-            else {
+            if let next = nextAttempt[itemID], next > Date() {
                 return nil
             }
-            try data.write(to: cached, options: [.atomic])
-            touch(cached)
-            evictIfNeeded()
-        } catch {
-            return nil
+            if downloadWaiters[itemID] != nil {
+                // Ту же обложку уже качает другая карточка: ждём её и смотрим кэш заново.
+                await withCheckedContinuation { downloadWaiters[itemID, default: []].append($0) }
+                continue
+            }
+            downloadWaiters[itemID] = []
+            await download(itemID: itemID, from: remoteURL, to: cached)
+            downloadWaiters.removeValue(forKey: itemID)?.forEach { $0.resume() }
         }
-        return cached
+        return nil
+    }
+
+    /// Итог: файл записан, обложка отложена через `nextAttempt` или задача отменена.
+    private func download(itemID: String, from remoteURL: URL, to destination: URL) async {
+        await acquireDownloadSlot()
+        defer { releaseDownloadSlot() }
+
+        for _ in 0..<Self.maxThrottledAttempts {
+            let pause = throttledUntil.timeIntervalSinceNow
+            if pause > 0 {
+                try? await Task.sleep(for: .seconds(pause))
+            }
+            guard !Task.isCancelled else { return }
+
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await JellyfinNetworking.shared.session.data(from: remoteURL)
+            } catch {
+                if !Task.isCancelled {
+                    postpone(itemID, by: Self.failureRetryInterval)
+                }
+                return
+            }
+
+            let httpResponse = response as? HTTPURLResponse
+            let status = httpResponse?.statusCode ?? 0
+            if status == 429 || status == 503 {
+                let delay = HTTPRetry.delay(retryAfter: httpResponse?.value(forHTTPHeaderField: "Retry-After"))
+                throttledUntil = max(throttledUntil, Date().addingTimeInterval(delay))
+                continue
+            }
+            guard (200..<300).contains(status), isImageData(data) else {
+                postpone(itemID, by: status == 404 ? Self.missingRetryInterval : Self.failureRetryInterval)
+                return
+            }
+            do {
+                try data.write(to: destination, options: [.atomic])
+            } catch {
+                postpone(itemID, by: Self.failureRetryInterval)
+                return
+            }
+            touch(destination)
+            evictIfNeeded()
+            return
+        }
+        postpone(itemID, by: Self.failureRetryInterval)
+    }
+
+    private func acquireDownloadSlot() async {
+        if activeDownloads < Self.maxConcurrentDownloads {
+            activeDownloads += 1
+            return
+        }
+        // Слот передаёт освободивший его в releaseDownloadSlot, счётчик при этом не меняется.
+        await withCheckedContinuation { slotWaiters.append($0) }
+    }
+
+    private func releaseDownloadSlot() {
+        if slotWaiters.isEmpty {
+            activeDownloads -= 1
+        } else {
+            slotWaiters.removeFirst().resume()
+        }
+    }
+
+    private func postpone(_ itemID: String, by interval: TimeInterval) {
+        nextAttempt[itemID] = Date().addingTimeInterval(interval)
     }
 
     func setLimitMB(_ limitMB: Int) {
@@ -60,6 +141,7 @@ actor ArtworkCache {
     }
 
     func clear() {
+        nextAttempt.removeAll()
         try? FileManager.default.removeItem(at: baseDirectory)
         try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
     }

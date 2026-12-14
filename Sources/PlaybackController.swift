@@ -13,6 +13,11 @@ final class PlaybackController: NSObject {
     private var lastReportedPosition: TimeInterval = 0
     private var seekGeneration = 0
     private var isSeeking = false
+    private var reports = PlaybackReportLedger()
+    /// Последний поставленный в очередь отчёт: следующий уходит только после него.
+    private var reportQueue: Task<Void, Never>?
+    /// Куда слать Stopped в конце трека — туда же, куда ушёл его старт.
+    private var reportTarget: (session: JellyfinSession, client: any JellyfinAPI)?
     var onProgress: ((TimeInterval, TimeInterval) -> Void)?
     var onError: ((String) -> Void)?
     var onFinished: (() -> Void)?
@@ -74,6 +79,8 @@ final class PlaybackController: NSObject {
     }
 
     func play(track: Track, session: JellyfinSession, client: any JellyfinAPI) async throws {
+        // Прежний трек закрываем позицией на момент переключения, до запроса нового.
+        send(reports.finish(at: currentPosition()), session: session, client: client)
         let context = try await client.playbackContext(for: track, session: session)
         try Task.checkCancellation()
         let asset = AVURLAsset(url: context.streamURL, options: [
@@ -91,7 +98,8 @@ final class PlaybackController: NSObject {
         nowPlaying.update(track: track, isPlaying: true, elapsed: 0, duration: context.duration)
         onProgress?(0, context.duration ?? track.duration)
         startProgressTimer(session: session, client: client)
-        await client.reportPlaybackStart(track: track, context: context, session: session)
+        reportTarget = (session, client)
+        send(reports.start(track: track, context: context), session: session, client: client)
     }
 
     func toggle(session: JellyfinSession, client: any JellyfinAPI) {
@@ -102,22 +110,20 @@ final class PlaybackController: NSObject {
         guard let track = currentTrack, let context = currentContext else { return }
         if playing {
             player.play()
-            nowPlaying.update(track: track, isPlaying: true, elapsed: currentPosition(), duration: context.duration)
-            Task { await client.reportPlaybackProgress(track: track, context: context, session: session, position: currentPosition(), isPaused: false) }
         } else {
             player.pause()
-            nowPlaying.update(track: track, isPlaying: false, elapsed: currentPosition(), duration: context.duration)
-            Task { await client.reportPlaybackProgress(track: track, context: context, session: session, position: currentPosition(), isPaused: true) }
         }
+        nowPlaying.update(track: track, isPlaying: playing, elapsed: currentPosition(), duration: context.duration)
+        send(reports.progress(at: currentPosition(), isPaused: !playing), session: session, client: client)
     }
 
     func stop(session: JellyfinSession, client: any JellyfinAPI) {
-        guard let track = currentTrack, let context = currentContext else {
+        send(reports.finish(at: currentPosition()), session: session, client: client)
+        guard currentTrack != nil, currentContext != nil else {
             player.pause()
             nowPlaying.clear()
             return
         }
-        let position = currentPosition()
         progressTimer?.invalidate()
         progressTimer = nil
         itemStatusObservation = nil
@@ -130,7 +136,6 @@ final class PlaybackController: NSObject {
         )
         player.pause()
         nowPlaying.clear()
-        Task { await client.reportPlaybackStopped(track: track, context: context, session: session, position: position) }
         currentContext = nil
         currentTrack = nil
         onProgress?(0, 0)
@@ -156,16 +161,12 @@ final class PlaybackController: NSObject {
     }
 
     func reportProgressIfNeeded(session: JellyfinSession, client: any JellyfinAPI) {
-        guard let track = currentTrack, let context = currentContext else { return }
-        Task {
-            await client.reportPlaybackProgress(
-                track: track,
-                context: context,
-                session: session,
-                position: currentPosition(),
-                isPaused: !isPlaying
-            )
-        }
+        send(reports.progress(at: currentPosition(), isPaused: !isPlaying), session: session, client: client)
+    }
+
+    /// Дождаться отправки уже поставленных в очередь отчётов.
+    func waitForReports() async {
+        await reportQueue?.value
     }
 
     func loadNowPlayingArtwork(from url: URL, for track: Track) async {
@@ -178,6 +179,29 @@ final class PlaybackController: NSObject {
 
     private func currentPosition() -> TimeInterval {
         PlaybackTime.normalizedPosition(player.currentTime().seconds)
+    }
+
+    /// Отчёты уходят по одному и по порядку: Stopped прежнего трека — раньше старта следующего.
+    private func send(_ reports: [PlaybackReport], session: JellyfinSession, client: any JellyfinAPI) {
+        guard !reports.isEmpty else { return }
+        let previous = reportQueue
+        reportQueue = Task {
+            await previous?.value
+            for report in reports {
+                await Self.deliver(report, session: session, client: client)
+            }
+        }
+    }
+
+    private static func deliver(_ report: PlaybackReport, session: JellyfinSession, client: any JellyfinAPI) async {
+        switch report {
+        case let .started(track, context):
+            await client.reportPlaybackStart(track: track, context: context, session: session)
+        case let .progress(track, context, position, isPaused):
+            await client.reportPlaybackProgress(track: track, context: context, session: session, position: position, isPaused: isPaused)
+        case let .stopped(track, context, position):
+            await client.reportPlaybackStopped(track: track, context: context, session: session, position: position)
+        }
     }
 
     private func startProgressTimer(session: JellyfinSession, client: any JellyfinAPI) {
@@ -221,6 +245,10 @@ final class PlaybackController: NSObject {
         guard let item = notification.object as? AVPlayerItem, item === player.currentItem else { return }
         progressTimer?.invalidate()
         progressTimer = nil
+        if let target = reportTarget {
+            let duration = currentContext?.duration ?? currentTrack?.duration ?? 0
+            send(reports.finish(at: max(duration, currentPosition())), session: target.session, client: target.client)
+        }
         onFinished?()
     }
 }

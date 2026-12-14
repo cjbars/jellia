@@ -1,7 +1,10 @@
 import Foundation
+import Synchronization
 
 enum JellyfinError: LocalizedError {
     case invalidServerURL
+    /// Ни один адрес-кандидат не ответил как Jellyfin API.
+    case noServerAPI(URL)
     case network(URL, URLError)
     case missingAccessToken
     case missingUserID
@@ -14,32 +17,25 @@ enum JellyfinError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidServerURL: return "Invalid server URL"
+        case let .noServerAPI(url):
+            return "No Jellyfin API found at \(url.absoluteString). Navidrome serves it at /jellyfin once ND_JELLYFIN_ENABLED=true is set."
         case let .network(url, error):
-            if error.code == .notConnectedToInternet, Self.isLocalNetworkURL(url) {
-                return "Local network access is blocked for \(url.host() ?? url.absoluteString). Enable Jellia in System Settings > Privacy & Security > Local Network."
+            if LocalNetworkAccess.isBlocked(code: error.code, host: url.host()), let host = url.host() {
+                return "Local network access is blocked for \(host). Enable Jellia in System Settings > Privacy & Security > Local Network."
             }
             return "Cannot connect to \(url.absoluteString): \(error.localizedDescription)"
-        case .missingAccessToken: return "Missing Jellyfin access token"
-        case .missingUserID: return "Missing Jellyfin user ID"
-        case .missingItemID: return "Missing Jellyfin item ID"
-        case .badResponse: return "Unexpected Jellyfin response"
+        case .missingAccessToken: return "The server returned no access token"
+        case .missingUserID: return "The server returned no user ID"
+        case .missingItemID: return "The server returned no item ID"
+        case .badResponse: return "Unexpected server response"
         case let .httpStatus(status, body):
             if status == 401 {
-                return "Jellyfin rejected the login. Check username and password."
+                return "The server rejected the login. Check username and password."
             }
-            return "Jellyfin returned HTTP \(status): \(body)"
+            return "The server returned HTTP \(status): \(body)"
         case .noMediaSource: return "No playable media source"
-        case .emptyInstantMix: return "Jellyfin returned an empty station"
+        case .emptyInstantMix: return "The server returned an empty station"
         }
-    }
-
-    private static func isLocalNetworkURL(_ url: URL) -> Bool {
-        guard let host = url.host() else { return false }
-        if host == "localhost" || host.hasSuffix(".local") { return true }
-        if host.hasPrefix("127.") || host.hasPrefix("10.") || host.hasPrefix("192.168.") { return true }
-
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        return octets.count == 4 && octets[0] == 172 && (16...31).contains(octets[1])
     }
 }
 
@@ -61,11 +57,21 @@ private enum JellyfinLimit {
     static let libraryPage = "100"
 }
 
+/// Какой путь записи оценки принял сервер.
+private enum RatingRoute: Sendable {
+    case jellyfin
+    case navidrome
+}
+
 final class JellyfinClient: JellyfinAPI {
     private let session = JellyfinNetworking.shared.session
+    /// Сработавший путь оценки по адресу сервера: на Navidrome 0.64.2 путь Jellyfin отвечает 404.
+    private let ratingRoutes = Mutex<[URL: RatingRoute]>([:])
     private let clientName = AppConfiguration.name
     private let version = AppConfiguration.version
-    private let deviceName = ProcessInfo.processInfo.hostName
+    // Имя компьютера из настроек macOS, а не hostName: тот идёт через обратный DNS
+    // и меняется вместе с сетью, а сервер на каждое новое имя заводит новый плеер.
+    private let deviceName = Host.current().localizedName ?? "Mac"
     private let deviceID: String
 
     init() {
@@ -79,11 +85,35 @@ final class JellyfinClient: JellyfinAPI {
         }
     }
 
-    func authenticate(serverURL: String, username: String, password: String) async throws -> JellyfinSession {
-        guard let baseURL = normalizedBaseURL(serverURL) else {
+    func resolveServer(serverURL: String) async throws -> ResolvedServer {
+        let candidates = ServerURL.candidates(for: serverURL)
+        guard let first = candidates.first else {
             throw JellyfinError.invalidServerURL
         }
+        for candidate in candidates {
+            if let info = try await probeServerInfo(serverURL: candidate) {
+                return ResolvedServer(baseURL: candidate, info: info)
+            }
+        }
+        throw JellyfinError.noServerAPI(first)
+    }
 
+    /// `nil` — по адресу отвечает не Jellyfin API: ошибка HTTP, HTML или JSON без версии.
+    /// Сетевая ошибка пробрасывается: остальные кандидаты на том же хосте, перебирать их незачем.
+    private func probeServerInfo(serverURL: URL) async throws -> JellyfinServerInfo? {
+        do {
+            let info = try await loadServerInfo(serverURL: serverURL)
+            return info.rawVersion == nil ? nil : info
+        } catch let error as JellyfinError {
+            guard case .network = error else { return nil }
+            throw error
+        } catch {
+            return nil
+        }
+    }
+
+    func authenticate(server: ResolvedServer, username: String, password: String) async throws -> JellyfinSession {
+        let baseURL = server.baseURL
         let url = baseURL.appendingPathComponent("Users/AuthenticateByName")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -97,7 +127,7 @@ final class JellyfinClient: JellyfinAPI {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await JellyfinNetworking.shared.data(for: request)
         } catch let error as URLError {
             throw JellyfinError.network(url, error)
         }
@@ -118,7 +148,7 @@ final class JellyfinClient: JellyfinAPI {
             userName: decoded.user?.name ?? username,
             accessToken: accessToken,
             deviceID: deviceID,
-            server: try? await loadServerInfo(serverURL: baseURL)
+            server: server.info
         )
     }
 
@@ -193,6 +223,25 @@ final class JellyfinClient: JellyfinAPI {
             session: session
         )
         return response.items.compactMap(track(from:))
+    }
+
+    /// Свои прослушивания: Jellyfin и Jellyfin API Navidrome сортируют Audio по `PlayCount`.
+    func loadArtistTopTracks(artistID: String, artistName: String, session: JellyfinSession) async throws -> [Track] {
+        let response: JellyfinItemsResponse = try await get(
+            path: "Items",
+            queryItems: [
+                URLQueryItem(name: "userId", value: session.userID),
+                URLQueryItem(name: "ArtistIds", value: artistID),
+                URLQueryItem(name: "IncludeItemTypes", value: "Audio"),
+                URLQueryItem(name: "Recursive", value: "true"),
+                URLQueryItem(name: "Fields", value: JellyfinFields.track),
+                URLQueryItem(name: "SortBy", value: "PlayCount,SortName"),
+                URLQueryItem(name: "SortOrder", value: "Descending,Ascending"),
+                URLQueryItem(name: "Limit", value: String(ArtistTopTracks.limit))
+            ],
+            session: session
+        )
+        return ArtistTopTracks.played(response.items).compactMap(track(from:))
     }
 
     func loadArtistSongCount(artistID: String, session: JellyfinSession) async throws -> Int {
@@ -323,6 +372,16 @@ final class JellyfinClient: JellyfinAPI {
         try await loadInstantMix(path: "Playlists/\(playlistID)/InstantMix", session: session)
     }
 
+    func loadSimilarArtists(artistID: String, session: JellyfinSession) async throws -> [Artist] {
+        let items = try await loadSimilar(path: "Artists/\(artistID)/Similar", fields: nil, session: session)
+        return SimilarItems.distinct(items, excluding: artistID, id: \.id).compactMap(artist(from:))
+    }
+
+    func loadSimilarAlbums(albumID: String, session: JellyfinSession) async throws -> [Album] {
+        let items = try await loadSimilar(path: "Albums/\(albumID)/Similar", fields: JellyfinFields.album, session: session)
+        return SimilarItems.distinct(items, excluding: albumID, id: \.id).compactMap(album(from:))
+    }
+
     func playbackContext(for track: Track, session: JellyfinSession) async throws -> PlaybackContext {
         guard let itemID = track.itemID else {
             throw JellyfinError.missingItemID
@@ -334,7 +393,7 @@ final class JellyfinClient: JellyfinAPI {
         }
 
         let streamURL: URL
-        if let transcodingURL = source.transcodingUrl, let resolved = resolvedURL(transcodingURL, baseURL: session.serverURL) {
+        if let transcodingURL = source.transcodingUrl, let resolved = ServerURL.resolve(transcodingURL, against: session.serverURL) {
             streamURL = resolved
         } else {
             streamURL = audioStreamURL(itemID: itemID, source: source, session: session)
@@ -352,7 +411,7 @@ final class JellyfinClient: JellyfinAPI {
     private func authorizationHeader(accessToken: String?) -> String {
         var parts = [
             #"Client="\#(clientName)""#,
-            #"Device="\#(deviceName)""#,
+            #"Device="\#(AuthorizationField.encode(deviceName))""#,
             #"DeviceId="\#(deviceID)""#,
             #"Version="\#(version)""#
         ]
@@ -380,15 +439,20 @@ final class JellyfinClient: JellyfinAPI {
         }
     }
 
-    func artworkURL(itemID: String, maxWidth: Int, session: JellyfinSession) -> URL {
+    func artworkURL(itemID: String, maxWidth: Int, imageTag: String?, session: JellyfinSession) -> URL {
         let boundedWidth = min(max(maxWidth, 64), 1_024)
         var components = URLComponents(url: session.serverURL.appendingPathComponent("Items/\(itemID)/Images/Primary"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "format", value: "jpg"),
             URLQueryItem(name: "quality", value: boundedWidth <= 512 ? "85" : "90"),
             URLQueryItem(name: "maxHeight", value: String(boundedWidth)),
             URLQueryItem(name: "maxWidth", value: String(boundedWidth))
         ]
+        // С тегом адрес меняется вместе с картинкой: системный URLCache не отдаст старую.
+        if let imageTag {
+            queryItems.append(URLQueryItem(name: "tag", value: imageTag))
+        }
+        components?.queryItems = queryItems
         return components?.url ?? session.serverURL.appendingPathComponent("Items/\(itemID)/Images/Primary")
     }
 
@@ -437,6 +501,46 @@ final class JellyfinClient: JellyfinAPI {
         }
     }
 
+    /// Сначала путь Jellyfin, при 404 или 405 — путь Navidrome 0.64.2, и он запоминается для сервера.
+    /// Запасной путь убрать после релиза Navidrome с `POST /UserItems/{id}/UserData`.
+    func setRating(itemID: String, stars: Int, session: JellyfinSession) async throws {
+        let server = session.serverURL
+        if ratingRoutes.withLock({ $0[server] }) != .navidrome {
+            do {
+                try await setJellyfinRating(itemID: itemID, stars: stars, session: session)
+                ratingRoutes.withLock { $0[server] = .jellyfin }
+                return
+            } catch let JellyfinError.httpStatus(status, _) where status == 404 || status == 405 {
+                ratingRoutes.withLock { $0[server] = .navidrome }
+            }
+        }
+        try await setNavidromeRating(itemID: itemID, stars: stars, session: session)
+    }
+
+    private func setJellyfinRating(itemID: String, stars: Int, session: JellyfinSession) async throws {
+        let queryItems = [URLQueryItem(name: "userId", value: session.userID)]
+        if stars > 0 {
+            try await postChecked(
+                path: "UserItems/\(itemID)/UserData",
+                queryItems: queryItems,
+                body: JellyfinUserRatingUpdate(rating: TrackRating.serverRating(stars: stars)),
+                session: session
+            )
+        } else {
+            try await delete(path: "UserItems/\(itemID)/Rating", queryItems: queryItems, session: session)
+        }
+    }
+
+    private func setNavidromeRating(itemID: String, stars: Int, session: JellyfinSession) async throws {
+        let path = "Users/\(session.userID)/Items/\(itemID)/Rating"
+        if stars > 0 {
+            let queryItems = [URLQueryItem(name: "rating", value: String(TrackRating.serverRating(stars: stars)))]
+            try await postChecked(path: path, queryItems: queryItems, body: EmptyBody(), session: session)
+        } else {
+            try await delete(path: path, session: session)
+        }
+    }
+
     private func loadFavorites(for session: JellyfinSession) async throws -> [Track] {
         let response: JellyfinItemsResponse = try await get(
             path: "Items",
@@ -454,7 +558,7 @@ final class JellyfinClient: JellyfinAPI {
         )
         return response.items.compactMap { item in
             guard let id = item.id, let name = item.name else { return nil }
-            let artist = item.albumArtist ?? item.artists?.first ?? "Unknown Artist"
+            let artist = item.trackArtistName ?? "Unknown Artist"
             let sourceID = item.mediaSources?.first?.id ?? item.mediaSources?.first?.mediaSourceId
             return Track(
                 id: id,
@@ -468,9 +572,22 @@ final class JellyfinClient: JellyfinAPI {
                 playSessionID: nil,
                 albumID: item.albumID,
                 parentID: item.parentID,
-                artistID: item.albumArtists?.first?.id ?? item.artistItems?.first?.id
+                artistID: item.trackArtistID,
+                rating: item.ratingStars
             )
         }
+    }
+
+    private func loadSimilar(path: String, fields: String?, session: JellyfinSession) async throws -> [JellyfinItemDTO] {
+        var queryItems = [
+            URLQueryItem(name: "userId", value: session.userID),
+            URLQueryItem(name: "limit", value: String(SimilarItems.limit))
+        ]
+        if let fields {
+            queryItems.append(URLQueryItem(name: "fields", value: fields))
+        }
+        let response: JellyfinItemsResponse = try await get(path: path, queryItems: queryItems, session: session)
+        return response.items
     }
 
     private func loadInstantMix(path: String, session: JellyfinSession) async throws -> [Track] {
@@ -511,21 +628,30 @@ final class JellyfinClient: JellyfinAPI {
         for session: JellyfinSession,
         progress: @escaping @MainActor @Sendable (Int, Int?) -> Void
     ) async throws -> [Artist] {
-        try await loadPagedItems(
+        let baseQueryItems = [
+            URLQueryItem(name: "UserId", value: session.userID),
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "IncludeItemTypes", value: "Audio"),
+            URLQueryItem(name: "Fields", value: "SortName"),
+            URLQueryItem(name: "SortBy", value: "SortName"),
+            URLQueryItem(name: "SortOrder", value: "Ascending"),
+            URLQueryItem(name: "EnableTotalRecordCount", value: "true")
+        ]
+        let trackArtists = try await loadPagedItems(
             path: "Artists",
-            baseQueryItems: [
-                URLQueryItem(name: "UserId", value: session.userID),
-                URLQueryItem(name: "Recursive", value: "true"),
-                URLQueryItem(name: "IncludeItemTypes", value: "Audio"),
-                URLQueryItem(name: "SortBy", value: "SortName"),
-                URLQueryItem(name: "SortOrder", value: "Ascending"),
-                URLQueryItem(name: "EnableTotalRecordCount", value: "true")
-            ],
+            baseQueryItems: baseQueryItems,
             limit: 500,
             session: session,
             progress: progress
         )
-        .compactMap(artist(from:))
+        let albumArtists = try await loadPagedItems(
+            path: "Artists/AlbumArtists",
+            baseQueryItems: baseQueryItems,
+            limit: 500,
+            session: session,
+            progress: progress
+        )
+        return ArtistListMerge.merge(trackArtists, albumArtists).compactMap(artist(from:))
     }
 
     private func loadPagedItems(
@@ -573,7 +699,8 @@ final class JellyfinClient: JellyfinAPI {
             itemID: id,
             name: name,
             trackCount: item.childCount ?? 0,
-            durationText: runtimeText(from: item.runTimeTicks)
+            durationText: runtimeText(from: item.runTimeTicks),
+            imageTag: item.primaryImageTag
         )
     }
 
@@ -602,13 +729,14 @@ final class JellyfinClient: JellyfinAPI {
             overview: item.overview,
             trackCount: item.childCount ?? 0,
             durationText: runtimeText(from: item.runTimeTicks),
-            artistID: item.albumArtists?.first?.id ?? item.artistItems?.first?.id
+            artistID: item.albumArtists?.first?.id ?? item.artistItems?.first?.id,
+            rating: item.ratingStars
         )
     }
 
     private func track(from item: JellyfinItemDTO) -> Track? {
         guard let id = item.id, let name = item.name else { return nil }
-        let artist = item.albumArtist ?? item.artists?.first ?? "Unknown Artist"
+        let artist = item.trackArtistName ?? "Unknown Artist"
         let sourceID = item.mediaSources?.first?.id ?? item.mediaSources?.first?.mediaSourceId
         return Track(
             id: id,
@@ -624,7 +752,8 @@ final class JellyfinClient: JellyfinAPI {
             parentID: item.parentID,
             trackNumber: item.indexNumber,
             discNumber: item.parentIndexNumber,
-            artistID: item.albumArtists?.first?.id ?? item.artistItems?.first?.id
+            artistID: item.trackArtistID,
+            rating: item.ratingStars
         )
     }
 
@@ -735,40 +864,6 @@ final class JellyfinClient: JellyfinAPI {
         return resolved
     }
 
-    private func normalizedBaseURL(_ value: String) -> URL? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let components = URLComponents(string: trimmed),
-           let scheme = components.scheme,
-           scheme == "http" || scheme == "https" {
-            return components.url
-        }
-
-        let hostCandidate = trimmed
-            .split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true)
-            .first?
-            .split(separator: ":", maxSplits: 1, omittingEmptySubsequences: true)
-            .first
-            .map(String.init) ?? trimmed
-        let scheme = isLocalHost(hostCandidate) ? "http" : "https"
-        return URLComponents(string: "\(scheme)://\(trimmed)")?.url
-    }
-
-    private func isLocalHost(_ host: String) -> Bool {
-        if host == "localhost" || host.hasSuffix(".local") { return true }
-        if host.hasPrefix("127.") || host.hasPrefix("10.") || host.hasPrefix("192.168.") { return true }
-
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        return octets.count == 4 && octets[0] == 172 && (16...31).contains(octets[1])
-    }
-
-    private func resolvedURL(_ value: String, baseURL: URL) -> URL? {
-        if let url = URL(string: value), url.scheme != nil {
-            return url
-        }
-        return URL(string: value, relativeTo: baseURL)?.absoluteURL
-    }
-
     private func validate(response: URLResponse, data: Data) throws {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw JellyfinError.badResponse
@@ -790,7 +885,7 @@ final class JellyfinClient: JellyfinAPI {
         }
 
         do {
-            return try await session.data(for: request)
+            return try await JellyfinNetworking.shared.data(for: request)
         } catch let error as URLError {
             throw JellyfinError.network(url, error)
         }

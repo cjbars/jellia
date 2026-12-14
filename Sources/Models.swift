@@ -118,8 +118,37 @@ enum ArtworkReference {
         track.albumID ?? track.parentID ?? track.itemID
     }
 
-    static func cacheKey(itemID: String, maxWidth: Int) -> String {
-        "\(itemID)-w\(min(max(maxWidth, 64), 1_024))"
+    /// Ключ кэша обложки. У Subsonic — с префиксом: одинаковые id в разных API не обязаны совпадать.
+    static func cacheKey(itemID: String, maxWidth: Int, api: ServerAPIKind = .jellyfin) -> String {
+        "\(api.cacheKeyPrefix)\(itemID)-w\(min(max(maxWidth, 64), 1_024))"
+    }
+
+    /// ID с тегом картинки. Тег идёт в имя файла, поэтому из него остаются только буквы и цифры.
+    static func taggedID(itemID: String, imageTag: String) -> String {
+        let safeTag = String(String.UnicodeScalarView(imageTag.unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0) && $0.isASCII
+        }))
+        return safeTag.isEmpty ? itemID : "\(itemID)-t\(safeTag)"
+    }
+}
+
+/// Оценка трека: в приложении 0–5 звёзд, в Jellyfin API поле `Rating` по шкале 0–10.
+enum TrackRating {
+    static let maxStars = 5
+
+    /// Как у Navidrome: половина шкалы с округлением, ненулевая оценка — минимум одна звезда.
+    static func stars(fromServerRating value: Double?) -> Int {
+        guard let value, value.isFinite, value > 0 else { return 0 }
+        return min(max(Int((value / 2).rounded()), 1), maxStars)
+    }
+
+    static func serverRating(stars: Int) -> Int {
+        min(max(stars, 0), maxStars) * 2
+    }
+
+    /// Клик по уже стоящей оценке снимает её.
+    static func stars(afterClicking clicked: Int, current: Int) -> Int {
+        clicked == current ? 0 : min(max(clicked, 0), maxStars)
     }
 }
 
@@ -138,6 +167,10 @@ struct Track: Identifiable, Codable, Hashable {
     var trackNumber: Int? = nil
     var discNumber: Int? = nil
     var artistID: String? = nil
+    /// Оценка в звёздах на момент загрузки; поставленная в приложении живёт в `AppState`.
+    var rating: Int? = nil
+    /// Subsonic: `coverArt` трека, id для `getCoverArt`. У Jellyfin — `nil`.
+    var coverArt: String? = nil
 
     var durationText: String {
         let totalSeconds = Int(duration.rounded())
@@ -184,6 +217,14 @@ struct Playlist: Identifiable, Codable, Hashable {
     var name: String
     var trackCount: Int
     var durationText: String
+    /// `ImageTags.Primary`: без него у плейлиста нет своей обложки, а Navidrome отдаёт заглушку.
+    var imageTag: String? = nil
+
+    /// Ключ картинки в памяти и на диске: с тегом, чтобы новая обложка не пряталась за старой.
+    var artworkKey: String? {
+        guard let itemID, let imageTag else { return nil }
+        return ArtworkReference.taggedID(itemID: itemID, imageTag: imageTag)
+    }
 
     func matchesSearch(_ query: String) -> Bool {
         guard !query.isEmpty else { return true }
@@ -197,6 +238,8 @@ struct Artist: Identifiable, Codable, Hashable {
     var name: String
     var genre: String
     var songCount: Int
+    /// Subsonic: `coverArt` артиста, id для `getCoverArt`. У Jellyfin — `nil`.
+    var coverArt: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -204,6 +247,7 @@ struct Artist: Identifiable, Codable, Hashable {
         case name
         case genre
         case songCount = "trackCount"
+        case coverArt
     }
 
     func matchesSearch(_ query: String) -> Bool {
@@ -233,6 +277,10 @@ struct Album: Identifiable, Codable, Hashable {
     var trackCount: Int
     var durationText: String
     var artistID: String? = nil
+    /// Subsonic: `coverArt` альбома, id для `getCoverArt`. У Jellyfin — `nil`.
+    var coverArt: String? = nil
+    /// Оценка в звёздах 0–5; у копий из кэша прежних версий — `nil`.
+    var rating: Int? = nil
 
     func releaseText(format: DateDisplayFormat = .year) -> String? {
         format.string(from: releaseDate, fallbackYear: year)
@@ -284,6 +332,23 @@ enum LibraryProjection {
     }
 }
 
+/// Похожие артисты и альбомы: блок «Similar» на экранах артиста и альбома.
+enum SimilarItems {
+    static let limit = 12
+
+    /// Порядок сервера, без самого объекта, повторов и элементов без id; не больше `limit`.
+    static func distinct<Item>(_ items: [Item], excluding ownID: String, id: (Item) -> String?) -> [Item] {
+        var seen: Set<String> = [ownID]
+        var result: [Item] = []
+        for item in items {
+            guard let itemID = id(item), !itemID.isEmpty, seen.insert(itemID).inserted else { continue }
+            result.append(item)
+            if result.count == limit { break }
+        }
+        return result
+    }
+}
+
 struct SearchResults {
     var tracks: [Track] = []
     var artists: [Artist] = []
@@ -295,6 +360,29 @@ struct SearchResults {
     }
 }
 
+/// Какой API сервера использует сессия.
+enum ServerAPIKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case jellyfin
+    case subsonic
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .jellyfin: return "Jellyfin"
+        case .subsonic: return "Subsonic"
+        }
+    }
+
+    /// Префикс ключей кэша: у Jellyfin пустой, чтобы не терять уже сохранённые обложки.
+    var cacheKeyPrefix: String {
+        switch self {
+        case .jellyfin: return ""
+        case .subsonic: return "sub-"
+        }
+    }
+}
+
 struct JellyfinSession: Codable, Sendable {
     var serverURL: URL
     var userID: String
@@ -303,6 +391,46 @@ struct JellyfinSession: Codable, Sendable {
     var deviceID: String
     /// Сведения о сервере; отсутствуют у сессий, сохранённых прежними версиями.
     var server: JellyfinServerInfo?
+    /// Тип API; у сессий, сохранённых прежними версиями, — Jellyfin.
+    var apiKind: ServerAPIKind
+    /// Пароль нужен только Subsonic: токен запроса считается из него на каждый запрос. У Jellyfin — `nil`.
+    var password: String?
+
+    init(
+        serverURL: URL,
+        userID: String,
+        userName: String,
+        accessToken: String,
+        deviceID: String,
+        server: JellyfinServerInfo? = nil,
+        apiKind: ServerAPIKind = .jellyfin,
+        password: String? = nil
+    ) {
+        self.serverURL = serverURL
+        self.userID = userID
+        self.userName = userName
+        self.accessToken = accessToken
+        self.deviceID = deviceID
+        self.server = server
+        self.apiKind = apiKind
+        self.password = password
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serverURL, userID, userName, accessToken, deviceID, server, apiKind, password
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        serverURL = try container.decode(URL.self, forKey: .serverURL)
+        userID = try container.decode(String.self, forKey: .userID)
+        userName = try container.decode(String.self, forKey: .userName)
+        accessToken = try container.decode(String.self, forKey: .accessToken)
+        deviceID = try container.decode(String.self, forKey: .deviceID)
+        server = try container.decodeIfPresent(JellyfinServerInfo.self, forKey: .server)
+        apiKind = (try? container.decodeIfPresent(ServerAPIKind.self, forKey: .apiKind)) ?? .jellyfin
+        password = try container.decodeIfPresent(String.self, forKey: .password)
+    }
 }
 
 struct PlaybackContext {

@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var windowItem: NSMenuItem?
     private var playPauseItem: NSMenuItem?
     private var nextItem: NSMenuItem?
+    private var isTerminationPending = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         if activateExistingInstanceIfNeeded() {
@@ -44,8 +45,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminationPending else { return .terminateLater }
+        // Ждём отправки Stopped, но не дольше двух секунд, если сервер не отвечает.
+        isTerminationPending = true
+        Task {
+            await AppState.shared.stopPlaybackBeforeExit()
+            replyToTermination(sender)
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            replyToTermination(sender)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         AppState.shared.stopPlayback()
+    }
+
+    private func replyToTermination(_ sender: NSApplication) {
+        guard isTerminationPending else { return }
+        isTerminationPending = false
+        sender.reply(toApplicationShouldTerminate: true)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

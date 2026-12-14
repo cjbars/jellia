@@ -100,7 +100,7 @@ struct SearchResultsView: View {
                         ForEach(visiblePlaylists) { playlist in
                             HStack {
                                 RemoteArtworkView(
-                                    artworkID: playlist.itemID ?? playlist.id,
+                                    artworkID: playlist.artworkKey ?? playlist.itemID ?? playlist.id,
                                     fallbackSymbol: AppIcon.playlists,
                                     fallbackGradient: AppFallback.playlist,
                                     size: 38,

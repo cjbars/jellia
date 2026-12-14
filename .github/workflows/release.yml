@@ -64,9 +64,14 @@ jobs:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           {
-            echo 'Универсальная сборка (Apple Silicon и Intel), macOS 26 и новее.'
+            # Раздел версии из CHANGELOG.md (от «## <версия>» до следующего «## »), если он есть.
+            awk -v head="## $VERSION" '$0 == head { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md
             echo
-            echo 'Образ не подписан сертификатом Apple Developer ID, поэтому после установки снимите карантин:'
+            echo '### Install'
+            echo
+            echo 'Universal build (Apple Silicon and Intel), macOS 26 or newer.'
+            echo
+            echo 'The image is not signed with an Apple Developer ID certificate, so clear the quarantine flag after installing:'
             echo
             echo '```bash'
             echo 'xattr -dr com.apple.quarantine /Applications/Jellia.app'

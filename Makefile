@@ -13,7 +13,7 @@ INFO_PLIST := Resources/Info.plist
 APP_RESOURCES := \
 	Resources/Jellia.icns
 
-VERSION ?= 0.1.6
+VERSION ?= 0.2.0
 # Номер сборки выводится из версии: 0.1.5 → 10500, 0.2.0 → 20000, 1.0.0 → 1000000.
 # Так номер монотонно растёт вместе с версией и совпадает у локальной и релизной сборки.
 # Для пересборки той же версии оставлен зазор: BUILD_NUMBER=10501.
@@ -22,6 +22,14 @@ ARCH ?= $(shell uname -m)
 # Список архитектур приложения: локально — своя, в релизе — «arm64 x86_64».
 ARCHS ?= $(ARCH)
 MACOSX_DEPLOYMENT_TARGET ?= 26.0
+# В Command Line Tools 27 нет плагина SwiftUIMacros, без него SDK macOS 27 не раскрывает @State.
+# Без Xcode собираем против SDK 26 из тех же CLT; с Xcode (CI) SDK не трогаем. Переопределить: SDKROOT=…
+ifeq ($(shell xcode-select -p 2>/dev/null),/Library/Developer/CommandLineTools)
+SDKROOT ?= $(lastword $(sort $(wildcard /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk)))
+endif
+ifneq ($(SDKROOT),)
+export SDKROOT
+endif
 AVAILABLE_CODE_SIGN_IDENTITY := $(shell security find-identity -v -p codesigning | grep -m 1 '"' | cut -d '"' -f 2)
 CODE_SIGN_IDENTITY ?= $(if $(AVAILABLE_CODE_SIGN_IDENTITY),$(AVAILABLE_CODE_SIGN_IDENTITY),-)
 
@@ -76,7 +84,10 @@ install: build
 	ditto "$(APP_BUNDLE)" "$(INSTALLED_APP)"
 	@echo "✅ Установлено: $(INSTALLED_APP)"
 
+# Запущенную Jellia сначала закрываем: `open` не перезапускает уже открытое приложение, осталась бы старая сборка.
 install-run: install
+	osascript -e 'if application "Jellia" is running then tell application "Jellia" to quit'
+	@for i in $$(seq 50); do pgrep -xq Jellia || break; sleep 0.2; done
 	open "$(INSTALLED_APP)"
 
 dmg: build
@@ -97,7 +108,7 @@ check: prepare
 	$(MAKE) test
 
 test: prepare
-	swiftc Sources/AppIcons.swift Sources/JellyfinDTO.swift Sources/Models.swift Sources/PlaybackTime.swift Sources/ServerVersion.swift Sources/Stores/KeychainStore.swift Sources/Stores/SessionStore.swift Tests/CoreTests.swift \
+	swiftc Sources/AppIcons.swift Sources/JellyfinDTO.swift Sources/Models.swift Sources/PlaybackReports.swift Sources/PlaybackTime.swift Sources/ServerHTTP.swift Sources/ServerVersion.swift Sources/SubsonicDTO.swift Sources/Stores/KeychainStore.swift Sources/Stores/SessionStore.swift Tests/CoreTests.swift \
 		-module-cache-path "$(BUILD_DIR)/ModuleCache" \
 		-target $(ARCH)-apple-macosx$(MACOSX_DEPLOYMENT_TARGET) \
 		-swift-version 6 -warnings-as-errors \

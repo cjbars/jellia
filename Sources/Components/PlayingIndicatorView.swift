@@ -3,10 +3,14 @@ import SwiftUI
 struct PlayingIndicatorView: View {
     let isPlaying: Bool
 
+    /// Окно неактивно, свёрнуто или закрыто в трей — полоски замирают, кадры не считаются.
+    @Environment(\.appearsActive) private var appearsActive
+
     var body: some View {
         Group {
             if isPlaying {
-                TimelineView(.animation) { timeline in
+                // Не чаще 10 кадров в секунду: на каждый кадр экрана SwiftUI пересчитывал окно.
+                TimelineView(.animation(minimumInterval: 0.1, paused: !appearsActive)) { timeline in
                     bars(at: timeline.date.timeIntervalSinceReferenceDate)
                 }
             } else {

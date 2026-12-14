@@ -41,6 +41,9 @@ struct AlbumDetailView: View {
                                     appState.startStation(from: album)
                                 }
                                 .disabled(album.itemID == nil)
+
+                                StarRatingView(album: album, appState: appState, size: 15)
+                                    .padding(.leading, AppSpacing.xs)
                             }
                             .padding(.top, AppSpacing.xxs)
                         }
@@ -69,6 +72,13 @@ struct AlbumDetailView: View {
                     } else {
                         AlbumTracksView(appState: appState)
                     }
+                }
+
+                if !appState.isLoadingAlbum && !appState.selectedAlbumSimilar.isEmpty {
+                    Text("Similar Albums")
+                        .font(.headline)
+                        .padding(.top, AppSpacing.sm)
+                    SimilarAlbumsView(appState: appState)
                 }
             }
             .padding()
@@ -120,6 +130,25 @@ private struct AlbumGenresView: View {
                         .padding(.vertical, AppSpacing.xxs)
                         .background(Color.secondary.opacity(AppOpacity.subtle), in: Capsule())
                 }
+            }
+        }
+    }
+}
+
+/// Похожие альбомы: сетка, как у альбомов артиста.
+private struct SimilarAlbumsView: View {
+    @ObservedObject var appState: AppState
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: AppSpacing.sm)], spacing: AppSpacing.sm) {
+            ForEach(appState.selectedAlbumSimilar) { album in
+                AlbumCardView(
+                    album: album,
+                    dateFormat: appState.dateDisplayFormat,
+                    artworkURL: { await appState.artworkURL(for: album, maxWidth: 512) },
+                    onOpen: { appState.openAlbum(album) },
+                    onPlay: { appState.playAlbum(album) }
+                )
             }
         }
     }

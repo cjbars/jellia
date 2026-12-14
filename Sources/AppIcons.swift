@@ -11,6 +11,8 @@ enum AppIcon {
     static let artists = "music.mic"
     static let favorites = "heart"
     static let favoritesFilled = "heart.fill"
+    static let ratingStar = "star"
+    static let ratingStarFilled = "star.fill"
 
     static let track = "music.note"
     static let album = "rectangle.stack"

@@ -2,8 +2,8 @@
 
 # Jellia
 
-A native music client for [Jellyfin](https://jellyfin.org) on macOS. SwiftUI, no Electron and no
-web views: library, player and search are a regular Mac app.
+A native music client for [Jellyfin](https://jellyfin.org) and [Navidrome](https://www.navidrome.org)
+on macOS. SwiftUI, no Electron and no web views: library, player and search are a regular Mac app.
 
 [jellia website](https://cjbars.github.io/jellia/) · [latest release](https://github.com/cjbars/jellia/releases/latest)
 
@@ -20,14 +20,17 @@ web views: library, player and search are a regular Mac app.
   other Jellyfin clients;
 - Now Playing integration: artwork and controls in Control Center, on media keys and in the Dynamic Island;
 - Instant Mix radio from a track, album, artist or playlist;
+- similar artists and albums on artist and album pages;
+- artist top tracks: your own most played on Jellyfin, popular tracks from Navidrome's metadata agents over Subsonic;
 - search across tracks, albums, artists and playlists;
 - favorites toggled straight from any list;
+- 0–5 star ratings for tracks and albums;
 - artwork cache with a configurable size; credentials are stored in the macOS Keychain.
 
 ## Requirements
 
 - macOS 26 or newer;
-- a Jellyfin server (see the table below);
+- a Jellyfin or Navidrome server (see the tables below);
 - to build from source — Xcode command line tools with the macOS 26 SDK.
 
 ## Supported server versions
@@ -45,6 +48,18 @@ The endpoints Jellia uses are identical in `10.11` and `12.0`: paths, request pa
 schemas all match, so a per-version build would carry no difference. Once a breaking change does
 appear, it goes into a compatibility layer inside the client rather than into a separate build.
 
+### Navidrome
+
+Navidrome offers two APIs; pick one on the sign-in screen.
+
+| API | Server address | Status |
+| --- | --- | --- |
+| Jellyfin | server root or `/jellyfin`; needs `ND_JELLYFIN_ENABLED=true` | `0.64.2`, `0.65.0` |
+| Subsonic | server root, e.g. `http://nas.local:4533`; always on | `0.65.0` |
+
+Over Subsonic there is no playback position sync and no "appears on" list for artists. Signing in over
+Subsonic and then downgrading to 0.1.6 breaks the saved session: sign out and sign in again.
+
 ## Install
 
 Grab `Jellia-<version>.dmg` from the [releases](../../releases) page and drag the app to Applications.
@@ -58,8 +73,9 @@ xattr -dr com.apple.quarantine /Applications/Jellia.app
 
 or open the app from its context menu → Open and confirm.
 
-On first launch enter the server address, username and password. macOS will ask for local network
-access if the server lives on your LAN — without it the app cannot connect.
+On first launch choose the API (Jellyfin or Subsonic), enter the server address, username and password.
+macOS will ask for local network access if the server lives on your LAN — without it the app cannot
+connect, and Jellia shows a button that opens the right Settings pane.
 
 ## Build from source
 
@@ -82,4 +98,4 @@ The build must pass with `-swift-version 6 -strict-concurrency=complete -warning
 
 [MIT](LICENSE).
 
-Jellia is an independent project and is not affiliated with the Jellyfin team.
+Jellia is an independent project and is not affiliated with the Jellyfin or Navidrome teams.

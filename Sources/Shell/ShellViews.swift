@@ -9,19 +9,37 @@ struct LoginView: View {
             VStack(alignment: .leading, spacing: AppSpacing.xs) {
                 Text("Jellia")
                     .font(.largeTitle.bold())
-                Text("Sign in to your Jellyfin server.")
+                Text("Sign in to your Jellyfin or Navidrome server.")
                     .foregroundStyle(.secondary)
             }
 
             VStack(alignment: .leading, spacing: AppSpacing.control) {
                 VStack(alignment: .leading, spacing: AppSpacing.compact) {
+                    Text("API")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("API", selection: $appState.apiKind) {
+                        ForEach(ServerAPIKind.allCases) { kind in
+                            Text(kind.title).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                VStack(alignment: .leading, spacing: AppSpacing.compact) {
                     Text("Server URL")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("https://jellyfin.example.com", text: $appState.serverURL)
+                    TextField("https://music.example.com", text: $appState.serverURL)
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.leading)
                         .disableAutocorrection(true)
+                    if let loginServer = appState.loginServer {
+                        Text(loginServer.displayText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: AppSpacing.compact) {
@@ -66,7 +84,7 @@ struct LoginView: View {
                     }
                     .keyboardShortcut(.defaultAction)
 
-                    Text("Server URL is remembered automatically.")
+                    Text("Server URL and API are remembered automatically.")
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 4)
@@ -75,13 +93,16 @@ struct LoginView: View {
             .frame(width: 440, alignment: .leading)
             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: AppRadius.large, style: .continuous))
 
-            if let statusMessage = visibleStatusMessage {
+            if appState.isLocalNetworkBlocked {
+                LocalNetworkBlockedBanner()
+                    .frame(width: 440)
+            } else if let statusMessage = visibleStatusMessage {
                 Text(statusMessage)
                     .foregroundStyle(.secondary)
             }
         }
         .padding(AppSpacing.page)
-        .frame(width: 560, height: 520, alignment: .center)
+        .frame(width: 560, height: 570, alignment: .center)
     }
 
     private var visibleStatusMessage: String? {
@@ -137,6 +158,13 @@ struct MainShellView: View {
         } detail: {
             MainColumnView(appState: appState)
                 .navigationTitle("")
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if appState.isLocalNetworkBlocked {
+                        LocalNetworkBlockedBanner()
+                            .padding(.horizontal, AppSpacing.lg)
+                            .padding(.vertical, AppSpacing.xs)
+                    }
+                }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             PlayerBarView(appState: appState, progressState: appState.playbackProgress)

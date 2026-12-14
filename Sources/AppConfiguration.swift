@@ -6,6 +6,7 @@ enum AppConfiguration {
 
     enum DefaultsKey {
         static let serverURL = "serverURL"
+        static let apiKind = "apiKind"
         static let cacheSizeMB = "cacheSizeMB"
         static let dateDisplayFormat = "dateDisplayFormat"
         static let deviceID = "jellia.deviceID"

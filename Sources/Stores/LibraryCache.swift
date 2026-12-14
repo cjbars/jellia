@@ -5,6 +5,12 @@ struct LibraryCachePayload: Codable {
     var artists: [Artist]
     var favoriteTracks: [Track]
     var updatedAt: Date
+    /// Чья это копия: адрес сервера и тип API. У копий прежних версий нет — считаются Jellyfin.
+    var source: String?
+
+    static func source(serverURL: URL, api: ServerAPIKind) -> String {
+        "\(api.rawValue) \(serverURL.absoluteString)"
+    }
 }
 
 actor LibraryCache {

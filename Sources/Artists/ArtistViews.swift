@@ -265,7 +265,7 @@ private struct ArtistOverviewView: View {
     @ObservedObject var appState: AppState
 
     var body: some View {
-        let topTracks = Array(appState.selectedArtistTracks.prefix(5))
+        let topTracks = appState.selectedArtistTopTracks
         let topAlbums = Array(appState.selectedArtistAlbums.prefix(8))
         let topAppearances = Array(appState.selectedArtistAppearances.prefix(5))
         VStack(alignment: .leading, spacing: AppSpacing.md) {
@@ -295,9 +295,43 @@ private struct ArtistOverviewView: View {
                 )
             }
 
-            if topTracks.isEmpty && topAlbums.isEmpty && topAppearances.isEmpty && !appState.isLoadingArtist {
+            if !appState.selectedArtistSimilar.isEmpty {
+                Text("Similar Artists")
+                    .font(.headline)
+                SimilarArtistsView(appState: appState, artists: appState.selectedArtistSimilar)
+            }
+
+            if appState.selectedArtistTracks.isEmpty && topAlbums.isEmpty && topAppearances.isEmpty && !appState.isLoadingArtist {
                 Text("No content for this artist.")
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Похожие артисты: та же карточка, что в списке артистов, помельче.
+private struct SimilarArtistsView: View {
+    @ObservedObject var appState: AppState
+    let artists: [Artist]
+
+    private let cardWidth: CGFloat = 160
+
+    var body: some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: cardWidth, maximum: cardWidth), spacing: AppSpacing.sm)],
+            alignment: .leading,
+            spacing: AppSpacing.sm
+        ) {
+            ForEach(artists) { artist in
+                ArtistCardView(
+                    artist: artist,
+                    width: cardWidth,
+                    artworkURL: { await appState.artworkURL(for: artist, maxWidth: 512) },
+                    onOpen: { appState.openArtist(artist) },
+                    onPlay: { appState.playArtist(artist) },
+                    onStartStation: { appState.startStation(from: artist) },
+                    onLoadSongCount: { appState.loadArtistSongCountIfNeeded(artist) }
+                )
             }
         }
     }

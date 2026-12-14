@@ -296,6 +296,10 @@ struct PlayerBarView: View {
                             artistID: appState.currentTrack.artistID,
                             appState: appState
                         )
+                        if appState.currentTrack.itemID != nil {
+                            Spacer(minLength: AppSpacing.xs)
+                            StarRatingView(track: appState.currentTrack, appState: appState)
+                        }
                     }
 
                     TrackProgressView(

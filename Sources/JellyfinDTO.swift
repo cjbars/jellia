@@ -64,9 +64,41 @@ struct JellyfinItemLinkDTO: Decodable {
 
 struct JellyfinUserItemDataDTO: Decodable {
     let isFavorite: Bool?
+    /// Оценка по шкале 0–10; без оценки Navidrome поле не присылает.
+    let rating: Double?
+    let playCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case isFavorite = "IsFavorite"
+        case rating = "Rating"
+        case playCount = "PlayCount"
+    }
+}
+
+enum ArtistListMerge {
+    /// `/Artists` у Navidrome — только исполнители треков; артисты альбомов (Various Artists) — в `/Artists/AlbumArtists`.
+    /// Объединяем по id, порядок — по `SortName`, без него — по имени.
+    static func merge(_ trackArtists: [JellyfinItemDTO], _ albumArtists: [JellyfinItemDTO]) -> [JellyfinItemDTO] {
+        var seen = Set<String>()
+        let unique = (trackArtists + albumArtists).filter { item in
+            guard let id = item.id else { return false }
+            return seen.insert(id).inserted
+        }
+        return unique.sorted { sortKey($0).localizedStandardCompare(sortKey($1)) == .orderedAscending }
+    }
+
+    private static func sortKey(_ item: JellyfinItemDTO) -> String {
+        item.sortName ?? item.name ?? ""
+    }
+}
+
+enum ArtistTopTracks {
+    static let limit = 5
+
+    /// Свой топ по Jellyfin API: только прослушанные треки, ответ уже отсортирован сервером по `PlayCount`.
+    /// Без прослушиваний топа нет — иначе вышел бы алфавит.
+    static func played(_ items: [JellyfinItemDTO]) -> [JellyfinItemDTO] {
+        Array(items.filter { ($0.userData?.playCount ?? 0) > 0 }.prefix(limit))
     }
 }
 
@@ -95,11 +127,15 @@ struct JellyfinItemDTO: Decodable {
     let songCount: Int?
     let albumCount: Int?
     let mediaSources: [JellyfinMediaSourceDTO]?
+    let imageTags: [String: String]?
+    let sortName: String?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
         case parentID = "ParentId"
+        case imageTags = "ImageTags"
         case name = "Name"
+        case sortName = "SortName"
         case type = "Type"
         case album = "Album"
         case albumID = "AlbumId"
@@ -125,6 +161,24 @@ struct JellyfinItemDTO: Decodable {
 
     /// Признак избранного приходит в `UserData` (`UserItemDataDto`); корневой `IsFavorite` — запасной вариант.
     var isFavorite: Bool? { userData?.isFavorite ?? rootIsFavorite }
+
+    /// Артист трека для показа: исполнители трека (`Artists`), а артист альбома — только запасной.
+    /// В сборнике артист альбома — Various Artists, у треков свои исполнители.
+    var trackArtistName: String? {
+        if let names = artists?.filter({ !$0.isEmpty }), !names.isEmpty {
+            return names.joined(separator: ", ")
+        }
+        return albumArtist
+    }
+
+    /// Артист трека для перехода: первый из `ArtistItems`, затем артист альбома.
+    var trackArtistID: String? { artistItems?.first?.id ?? albumArtists?.first?.id }
+
+    /// Оценка в звёздах из `UserData.Rating`.
+    var ratingStars: Int { TrackRating.stars(fromServerRating: userData?.rating) }
+
+    /// Хэш основной картинки: меняется, когда сервер её перерисовал (например, коллаж плейлиста).
+    var primaryImageTag: String? { imageTags?["Primary"] }
 }
 
 struct JellyfinMediaSourceDTO: Decodable {
@@ -224,3 +278,12 @@ struct JellyfinPlaybackReportStop: Encodable {
 }
 
 struct EmptyBody: Encodable {}
+
+/// Тело `POST /UserItems/{id}/UserData`: меняется только оценка, остальные поля `UserData` не трогаем.
+struct JellyfinUserRatingUpdate: Encodable {
+    let rating: Int
+
+    enum CodingKeys: String, CodingKey {
+        case rating = "Rating"
+    }
+}

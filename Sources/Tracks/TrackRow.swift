@@ -62,6 +62,9 @@ struct TrackRow: View {
 
             Spacer()
 
+            StarRatingView(track: track, appState: appState)
+                .opacity(isHovering || appState.rating(for: track) > 0 ? 1 : AppOpacity.muted)
+
             FavoriteButton(track: track, appState: appState)
                 .opacity(isHovering || appState.isFavorite(track) ? 1 : AppOpacity.muted)
 
@@ -128,5 +131,58 @@ struct FavoriteButton: View {
         }
         .buttonStyle(.borderless)
         .help(appState.isFavorite(track) ? "Unfavorite" : "Favorite")
+    }
+}
+
+/// Пять звёзд: клик ставит оценку, клик по текущей — снимает. При наведении подсвечивает будущую оценку.
+struct StarRatingView: View {
+    let itemID: String?
+    let storedRating: Int?
+    @ObservedObject var appState: AppState
+    var size: CGFloat = 11
+
+    @State private var hoveredStars: Int?
+
+    init(track: Track, appState: AppState, size: CGFloat = 11) {
+        self.init(itemID: track.itemID, storedRating: track.rating, appState: appState, size: size)
+    }
+
+    init(album: Album, appState: AppState, size: CGFloat = 11) {
+        self.init(itemID: album.itemID, storedRating: album.rating, appState: appState, size: size)
+    }
+
+    init(itemID: String?, storedRating: Int?, appState: AppState, size: CGFloat = 11) {
+        self.itemID = itemID
+        self.storedRating = storedRating
+        self.appState = appState
+        self.size = size
+    }
+
+    var body: some View {
+        let current = appState.rating(itemID: itemID, stored: storedRating)
+        let shown = hoveredStars ?? current
+        HStack(spacing: 1) {
+            ForEach(1...TrackRating.maxStars, id: \.self) { star in
+                Button {
+                    appState.rate(itemID: itemID, stored: storedRating, stars: star)
+                } label: {
+                    Image(systemName: star <= shown ? AppIcon.ratingStarFilled : AppIcon.ratingStar)
+                        .font(.system(size: size))
+                        .foregroundStyle(star <= shown ? Color.accentColor : Color.secondary)
+                        .frame(width: size + 3, height: size + 5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredStars = star
+                    } else if hoveredStars == star {
+                        hoveredStars = nil
+                    }
+                }
+                .help(star == current ? "Remove rating" : "Rate \(star) of \(TrackRating.maxStars)")
+            }
+        }
+        .disabled(itemID == nil)
     }
 }
